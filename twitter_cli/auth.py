@@ -203,6 +203,14 @@ _CHROMIUM_BASE_DIRS: Dict[str, str] = {
     "brave": os.path.join("BraveSoftware", "Brave-Browser"),
 }
 
+# Firefox profile roots on Linux. Some distros use classic ~/.mozilla/firefox,
+# while XDG-oriented setups may store profiles under ~/.config/mozilla/firefox.
+_FIREFOX_LINUX_PROFILE_ROOTS = [
+    os.path.join("~", ".mozilla", "firefox"),
+    os.path.join("~", ".config", "mozilla", "firefox"),
+    os.path.join("~", "snap", "firefox", "common", ".mozilla", "firefox"),
+]
+
 # Default browser order for cookie extraction
 _DEFAULT_BROWSER_ORDER = ["arc", "chrome", "edge", "firefox", "brave"]
 
@@ -269,6 +277,36 @@ def _iter_chrome_cookie_files(browser_name: str) -> List[str]:
     return paths
 
 
+def _iter_firefox_cookie_files() -> List[str]:
+    """Return Firefox cookies.sqlite paths across known Linux/XDG locations.
+
+    browser_cookie3 only probes a subset of locations internally. We pre-resolve
+    concrete cookie files here so twitter-cli can support XDG-first Linux layouts
+    (for example ~/.config/mozilla/firefox) without requiring a symlink.
+    """
+    if sys.platform == "darwin":
+        roots = [os.path.join("~", "Library", "Application Support", "Firefox")]
+    elif sys.platform == "win32":
+        roots = [
+            os.path.join(os.environ.get("APPDATA", ""), "Mozilla", "Firefox"),
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Mozilla", "Firefox"),
+        ]
+    else:
+        roots = _FIREFOX_LINUX_PROFILE_ROOTS
+
+    paths: List[str] = []
+    seen: set[str] = set()
+    for root in roots:
+        expanded_root = os.path.expanduser(root)
+        if not os.path.isdir(expanded_root):
+            continue
+        for cookie_file in glob.glob(os.path.join(expanded_root, "*", "cookies.sqlite")):
+            if cookie_file not in seen and os.path.exists(cookie_file):
+                seen.add(cookie_file)
+                paths.append(cookie_file)
+    return sorted(paths)
+
+
 def _extract_in_process() -> Tuple[Optional[Dict[str, str]], List[str]]:
     """Extract cookies in the main process (required on macOS for Keychain access).
 
@@ -332,7 +370,25 @@ def _extract_in_process() -> Tuple[Optional[Dict[str, str]], List[str]]:
                     return cookies, diagnostics
                 attempts.append("%s[%s]=no-cookies" % (name, profile_name))
         else:
-            # Non-Chromium (Firefox): use default behavior
+            # Non-Chromium (Firefox): iterate known profile DBs first, then fallback.
+            cookie_files = _iter_firefox_cookie_files() if name == "firefox" else []
+            if cookie_files:
+                for cookie_file in cookie_files:
+                    profile_name = os.path.basename(os.path.dirname(cookie_file))
+                    try:
+                        jar = fn(cookie_file=cookie_file)
+                    except Exception as e:
+                        logger.debug("%s[%s] in-process extraction failed: %s", name, profile_name, e)
+                        attempts.append("%s[%s]=%s" % (name, profile_name, type(e).__name__))
+                        diagnostics.append("%s[%s]: %s" % (name, profile_name, e))
+                        continue
+                    cookies = _extract_cookies_from_jar(jar, source="%s[%s](in-process)" % (name, profile_name))
+                    if cookies:
+                        logger.info("Found cookies in %s profile '%s' (in-process)", name, profile_name)
+                        return cookies, diagnostics
+                    attempts.append("%s[%s]=no-cookies" % (name, profile_name))
+                continue
+
             try:
                 jar = fn()
             except Exception as e:
@@ -370,6 +426,11 @@ CHROMIUM_BASE_DIRS = {
     "edge": os.path.join("Microsoft Edge"),
     "brave": os.path.join("BraveSoftware", "Brave-Browser"),
 }
+FIREFOX_LINUX_PROFILE_ROOTS = [
+    os.path.join("~", ".mozilla", "firefox"),
+    os.path.join("~", ".config", "mozilla", "firefox"),
+    os.path.join("~", "snap", "firefox", "common", ".mozilla", "firefox"),
+]
 
 def iter_cookie_files(browser_name):
     base_dir = CHROMIUM_BASE_DIRS.get(browser_name)
@@ -402,6 +463,28 @@ def iter_cookie_files(browser_name):
         if os.path.exists(cf):
             paths.append(cf)
     return paths
+
+def iter_firefox_cookie_files():
+    if sys.platform == "darwin":
+        roots = [os.path.join("~", "Library", "Application Support", "Firefox")]
+    elif sys.platform == "win32":
+        roots = [
+            os.path.join(os.environ.get("APPDATA", ""), "Mozilla", "Firefox"),
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Mozilla", "Firefox"),
+        ]
+    else:
+        roots = FIREFOX_LINUX_PROFILE_ROOTS
+    paths = []
+    seen = set()
+    for root in roots:
+        expanded_root = os.path.expanduser(root)
+        if not os.path.isdir(expanded_root):
+            continue
+        for cookie_file in glob.glob(os.path.join(expanded_root, "*", "cookies.sqlite")):
+            if cookie_file not in seen and os.path.exists(cookie_file):
+                seen.add(cookie_file)
+                paths.append(cookie_file)
+    return sorted(paths)
 
 def extract_from_jar(jar, name, profile=""):
     result = {}
@@ -467,6 +550,21 @@ for name in browser_order:
                 sys.exit(0)
             attempts.append(f"{name}[{pname}]=no-cookies")
     else:
+        cookie_files = iter_firefox_cookie_files() if name == "firefox" else []
+        if cookie_files:
+            for cf in cookie_files:
+                pname = os.path.basename(os.path.dirname(cf))
+                try:
+                    jar = fn(cookie_file=cf)
+                except Exception as exc:
+                    attempts.append(f"{name}[{pname}]={type(exc).__name__}: {exc}")
+                    continue
+                r = extract_from_jar(jar, name, pname)
+                if r:
+                    print(json.dumps(r))
+                    sys.exit(0)
+                attempts.append(f"{name}[{pname}]=no-cookies")
+            continue
         try:
             jar = fn()
         except Exception as exc:

@@ -258,6 +258,76 @@ def test_iter_chrome_cookie_files_edge_linux_uses_microsoft_edge_path(monkeypatc
     assert paths[0].endswith(".config/microsoft-edge/Default/Cookies")
 
 
+def test_iter_firefox_cookie_files_supports_xdg_path(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(auth.sys, "platform", "linux")
+    profile_dir = tmp_path / ".config" / "mozilla" / "firefox" / "abcd.default-release"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / "cookies.sqlite").touch()
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    paths = auth._iter_firefox_cookie_files()
+
+    assert paths == [str(profile_dir / "cookies.sqlite")]
+
+
+def test_extract_in_process_uses_explicit_firefox_cookie_files(monkeypatch, tmp_path) -> None:
+    class Cookie:
+        def __init__(self, domain: str, name: str, value: str) -> None:
+            self.domain = domain
+            self.name = name
+            self.value = value
+
+    monkeypatch.setattr(auth, "_get_browser_order", lambda: ["firefox"])
+    firefox_cookie_file = tmp_path / "profile" / "cookies.sqlite"
+    firefox_cookie_file.parent.mkdir(parents=True)
+    firefox_cookie_file.touch()
+    monkeypatch.setattr(auth, "_iter_firefox_cookie_files", lambda: [str(firefox_cookie_file)])
+
+    calls = []
+
+    def fake_firefox(cookie_file=None):
+        calls.append(cookie_file)
+        return [Cookie(".x.com", "auth_token", "token"), Cookie(".x.com", "ct0", "csrf")]
+
+    fake_module = SimpleNamespace(
+        arc=lambda: pytest.fail("arc should not be used"),
+        chrome=lambda: pytest.fail("chrome should not be used"),
+        edge=lambda: pytest.fail("edge should not be used"),
+        firefox=fake_firefox,
+        brave=lambda: pytest.fail("brave should not be used"),
+    )
+    monkeypatch.setitem(sys.modules, "browser_cookie3", fake_module)
+
+    cookies, diagnostics = auth._extract_in_process()
+
+    assert cookies is not None
+    assert cookies["auth_token"] == "token"
+    assert calls == [str(firefox_cookie_file)]
+    assert diagnostics == []
+
+
+def test_extract_via_subprocess_script_supports_xdg_firefox_path(monkeypatch) -> None:
+    class Completed:
+        def __init__(self, stdout: str, stderr: str = "") -> None:
+            self.stdout = stdout
+            self.stderr = stderr
+
+    seen = {}
+
+    def _run(cmd, capture_output=True, text=True, timeout=15):
+        script = cmd[-1]
+        seen["script"] = script
+        return Completed(json.dumps({"error": "No Twitter cookies found", "attempts": []}))
+
+    monkeypatch.setattr(auth.subprocess, "run", _run)
+
+    cookies, diagnostics = auth._extract_via_subprocess()
+
+    assert cookies is None
+    assert 'os.path.join("~", ".config", "mozilla", "firefox")' in seen["script"]
+
+
 def test_iter_chrome_cookie_files_edge_windows_uses_user_data(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(auth.sys, "platform", "win32")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
